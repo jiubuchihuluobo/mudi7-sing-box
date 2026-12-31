@@ -1,0 +1,398 @@
+#!/bin/sh
+# BusyBox ash. admin.lock serializes operator actions, net.lock serializes the data plane.
+set -eu
+set -o pipefail
+umask 077
+cd "$(dirname "$0")"
+D="$(pwd -P)"
+INIT=/etc/init.d/mudi-sb
+R=/var/run/mudi-sb
+INC=/usr/share/nftables.d/chain-pre/input/92-mudi-sb.nft
+MARK=0x40000000/0x40000000
+ip() { /sbin/ip "$@"; }
+netstat() { /bin/netstat "$@"; }
+die() { echo "mudi-sb: $*" >&2; exit 1; }
+owned() {
+    case "$1" in
+        mudi_sb) nft list counter inet mudi_sb m7_owner_v1 >/dev/null 2>&1;;
+        mudi_lock) nft list counter inet mudi_lock m7_guard_v2 >/dev/null 2>&1;;
+    esac
+}
+ours() { [ "$(readlink "$INC" 2>/dev/null || :)" = "$R/input.nft" ]; }
+hooks() { nft list chain inet fw4 input | grep -F 'comment "m7-sb-' | sed -E 's/packets [0-9]+ bytes [0-9]+//g'; }
+hooked() {
+    hooks 2>/dev/null | awk '
+      /m7-sb-tproxy"/ && /br-lan/ && /meta mark/ && /socket transparent 1/ && /accept/ {tp++}
+      /m7-sb-dns"/ && /br-lan/ && /dnat/ && /proto-dst 53/ && /1053/ && /1054/ && /accept/ {dns++}
+      END {exit !(NR==2 && tp==1 && dns==1)}'
+}
+ready() {
+    pid="$(pidof sing-box 2>/dev/null || :)"
+    [ -n "$pid" ] && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$D/sing-box" ] || return 1
+    netstat -lnupt 2>/dev/null | awk -v pid="$pid/" '
+        index($NF,pid)==1 {seen[substr($1,1,3),$4]=1}
+        END {
+            split("0.0.0.0:1053 0.0.0.0:12345 :::1054 :::12346",a," ")
+            for(i in a) if(!seen["tcp",a[i]] || !seen["udp",a[i]]) exit 1
+            if(!seen["tcp","127.0.0.1:19090"]) exit 1
+        }'
+}
+rules() { ip "-$1" rule show | awk '$1=="100:" || $0 ~ /lookup 19289([ \t]|$)/'; }
+routes() { ip "-$1" route show table all | awk '/ table 19289( |$)/ {sub(/ table 19289/,""); print}'; }
+our_rule() { grep -Eq '^100:[[:space:]]+from all fwmark 0x40000000/0x40000000 iif br-lan( \[detached\])? lookup 19289[[:space:]]*$'; }
+our_route() { grep -Eq '^local (default|::/0|0\.0\.0\.0/0) dev lo( |$)'; }
+check_space() {
+    for v in 4 6; do
+        rule="$(rules "$v")"
+        route="$(routes "$v")"
+        if [ -n "$rule" ]; then
+            [ -f "$R/claimed" ] && [ "$(printf '%s\n' "$rule"|wc -l)" = 1 ] &&
+              printf '%s\n' "$rule" | our_rule || die "IPv$v rule conflict"
+        fi
+        if [ -n "$route" ]; then
+            [ -f "$R/claimed" ] && [ "$(printf '%s\n' "$route"|wc -l)" = 1 ] &&
+              printf '%s\n' "$route" | our_route || die "IPv$v route conflict"
+        fi
+    done
+    tables="$(nft list tables)"
+    for tab in mudi_sb mudi_lock; do
+        if echo "$tables" | grep -qx "table inet $tab"; then
+            [ -f "$R/claimed" ] && owned "$tab" || die "foreign $tab table"
+        fi
+    done
+    if [ -L "$INC" ] || [ -e "$INC" ]; then ours || die 'fw4 include conflict'; fi
+}
+routes_up() {
+    for v in 4 6; do
+        [ -n "$(routes "$v")" ] || ip "-$v" route add local default dev lo table 19289
+        rule="$(rules "$v")"
+        case "$rule" in
+            *detached*) if ip link show dev br-lan >/dev/null 2>&1; then
+                ip "-$v" rule del pref 100 iif br-lan fwmark "$MARK" lookup 19289
+                rule=
+            fi;;
+        esac
+        [ -n "$rule" ] || ip "-$v" rule add pref 100 iif br-lan fwmark "$MARK" lookup 19289
+    done
+}
+verify_routes() {
+    ip link show dev br-lan | grep -Eq '<([^>]*,)?UP(,|>)' || die 'br-lan down'
+    for v in 4 6; do
+        rule="$(rules "$v")"
+        [ -n "$rule" ] && [ -n "$(routes "$v")" ] || die "missing IPv$v policy"
+        case "$rule" in *detached*) die "detached IPv$v rule";; esac
+        if [ "$v" = 4 ]; then dst=1.1.1.1; src=192.0.2.25
+        else dst=2606:4700:4700::1111; src=2001:db8::25; fi
+        ip "-$v" route get "$dst" from "$src" iif br-lan mark 0x40000000 |
+            grep -Eq '^local .*dev lo( |$)' || die "IPv$v marked route not local"
+    done
+}
+prefixes() {
+    for v in 4 6; do
+        echo "flush set inet mudi_sb connected$v"
+        ip -o "-$v" route show dev br-lan 2>/dev/null | awk -v v="$v" '
+          $1 ~ /^[0-9a-fA-F:.]+(\/[0-9]+)?$/ && $1 !~ /\/0$/ && $0 !~ / via / {
+             print "add element inet mudi_sb connected" v " { " $1 " }"
+          }'
+    done
+}
+# Bit tests, including combined values, explicit masks and decimal marks.
+compat() {
+    claimed=0
+    [ ! -e "$R/claimed" ] || claimed=1
+    { ip -4 rule show && ip -6 rule show && nft -t -n list ruleset; } | awk -v claimed="$claimed" '
+      function number(x,    n,i) {
+        if(x !~ /^0x/) return x+0
+        for(i=3;i<=length(x);i++) n=n*16+index("0123456789abcdef",substr(x,i,1))-1
+        return n
+      }
+      function bits(x) {return int(number(tolower(x))/536870912)%4}
+      /^table / {own=($2=="inet" && ($3=="mudi_sb" || $3=="mudi_lock"))}
+      own {next}
+      claimed && /^100:.*fwmark 0x40000000\/0x40000000 iif br-lan.*lookup 19289/ {next}
+      claimed && /comment "m7-sb-tproxy"/ {next}
+      /flow (add|offload)|flowtable |tproxy / {bad=1}
+      /fwmark |(ct|meta) mark/ {
+        if(/fwmark /){split($0,z,"fwmark ");split(z[2],p," ");split(p[1],a,"/")
+          if(bits(a[1]) || bits(a[2])) bad=1
+          next
+        }
+        assigning=($0 ~ /(ct|meta) mark set /)
+        sub(/^.*(ct|meta) mark /,"")
+        gsub(/[();{},]/," ")
+        for(i=1;i<=NF;i++) {
+          if($i=="counter" || $i=="comment" || $i=="accept" || $i=="return") break
+          if($i ~ /^(0x[0-9a-fA-F]+|[0-9]+)$/) {
+            if(i>1 && $(i-1)=="&" && assigning) {
+              if(bits($i)!=3) bad=1
+              continue
+            }
+            if(bits($i)) bad=1
+          }
+        }
+      }
+      END {exit bad}'
+}
+verify_package() {
+    grep -qi E5800 /tmp/sysinfo/model && [ "$(cat /etc/glversion)" = 4.10.4 ] &&
+        [ "$(cat /etc/version.build)" = 1109 ] && [ "$(uname -m)" = aarch64 ] || die 'unsupported board/build'
+    ip -V | grep -q iproute2 || die 'requires iproute2'
+    [ "$(cat mode)" = pilot ] || [ "$(cat mode)" = all ] || die 'not a deployment package'
+    for c in nft ip netstat flock pidof fw4 sha256sum start-stop-daemon cmp timeout curl jsonfilter nslookup; do
+        command -v "$c" >/dev/null || die "missing $c"
+    done
+    sha256sum -cs SHA256SUMS || die 'manifest mismatch'
+    ./sing-box check -D "$D" -c "$D/config.json" || die 'sing-box check failed'
+}
+preflight() {
+    [ "$(id -u)" = 0 ] || die 'requires root'
+    verify_package
+    ip link show dev br-lan >/dev/null || die 'br-lan missing'
+    nft list chain inet fw4 input >/dev/null || die 'fw4 not running'
+    [ ! -f "$R/claimed" ] || die 'rollback current trial before reinstall'
+    check_space
+    if pidof sing-box >/dev/null || netstat -lnut | awk '$4 ~ /:(1053|1054|12345|12346|19090)$/ {busy=1} END {exit !busy}'; then
+        die 'another instance or occupied port'
+    fi
+    compat || die 'check reserved mark bits, TPROXY or flow offload'
+    nft -c -f policy.nft
+    { echo 'add table inet m7_check_only'; echo 'add chain inet m7_check_only input { type filter hook input priority 0; }'
+      sed 's/^iifname/add rule inet m7_check_only input iifname/' input.nft; } | nft -c -f -
+    echo "Preflight OK, scope $(cat mode). No traffic changed."
+}
+# Stateless dumps ignore packet counters. Terse checks omit large GeoIP elements.
+digest() {
+    terse=
+    [ "$1" != tick ] || terse=-t
+    { nft -s -n $terse list table inet mudi_lock && nft -s -n $terse list table inet mudi_sb; } | sha256sum
+}
+intact() {
+    [ -s "$R/$1.sum" ] && actual="$(digest "$1" 2>/dev/null)" && [ "$actual" = "$(cat "$R/$1.sum")" ]
+}
+reload_fw() { timeout -k 3 15 fw4 reload; }
+reconcile() {
+    [ ! -f "$R/stopping" ] || die 'rollback in progress'
+    [ -s "$R/trial" ] || [ -L /etc/rc.d/S12mudi-sb ] || die 'use trial first'
+    check_space
+    if [ ! -f "$R/claimed" ]; then
+        verify_package
+        compat || die 'incompatible network rules'
+        : >"$R/claimed"
+    fi
+    if ip link show dev br-lan >/dev/null 2>&1; then
+        prefixes >"$R/new"
+    else
+        : >"$R/new"
+    fi
+    verify=tick
+    [ "$1" != deep ] || verify=deep
+    if [ "$1" = refresh ] || ! intact "$verify"; then
+        cat policy.nft "$R/new" | nft -f -
+        digest tick >"$R/tick.sum"
+        digest deep >"$R/deep.sum"
+        mv "$R/new" "$R/prefixes"
+    elif ! cmp -s "$R/new" "$R/prefixes"; then
+        # Reapply the complete transaction if other elements have drifted.
+        if intact deep; then nft -f "$R/new"
+        else cat policy.nft "$R/new" | nft -f -
+        fi
+        digest deep >"$R/deep.sum"
+        mv "$R/new" "$R/prefixes"
+    fi
+    mkdir -p "$(dirname "$INC")"
+    if ! cmp -s input.nft "$R/input.nft"; then
+        cp input.nft "$R/input.tmp"
+        mv "$R/input.tmp" "$R/input.nft"
+    fi
+    ours || ln -s "$R/input.nft" "$INC"
+    routes_up
+    if [ "$1" != arm ] && nft list chain inet fw4 input >/dev/null 2>&1 && ! hooked; then
+        reload_fw
+        hooked || die 'fw4 auto includes disabled or broken'
+    fi
+    if [ "$1" = prime ]; then
+        verify_routes
+        hooked || die 'waiting for fw4 input'
+    fi
+}
+status() {
+    [ ! -e "$R/stopping" ] || die 'rollback pending'
+    check_space
+    intact deep || die 'policy table or guard drift'
+    prefixes | cmp -s - "$R/prefixes" || die 'LAN prefixes stale'
+    verify_routes
+    ours && cmp -s input.nft "$R/input.nft" && hooked || die 'fw4 exception missing'
+    compat || die 'incompatible network rules'
+    ready || die 'missing core or dual-stack listeners'
+    echo "LOCAL_READY scope=$(cat mode) (upstream checks separate)"
+    nft list counters table inet mudi_sb
+    nft list counters table inet mudi_lock
+}
+api() {
+    key="$(jsonfilter -i config.json -e '@.experimental.clash_api.secret')"
+    [ -n "$key" ] || die 'missing controller credential'
+    resource="$1"
+    shift
+    printf 'Authorization: Bearer %s\n' "$key" |
+        curl -q --noproxy '*' --max-time 10 -fsS -H @- "$@" "http://127.0.0.1:19090/proxies/LA02$resource"
+}
+select_node() {
+    if [ "$#" -gt 0 ]; then
+        case "$1" in ''|*[!A-Za-z0-9_-]*) die 'invalid selection';; esac
+        api '' | jsonfilter -e '@.all[*]' | grep -Fx -- "$1" >/dev/null || die 'unknown node'
+        api '' -X PUT -H 'Content-Type: application/json' --data "{\"name\":\"$1\"}"
+    fi
+    now="$(api '' | jsonfilter -e '@.now')"
+    [ -n "$now" ] || die 'selector unavailable'
+    [ "$#" = 0 ] || [ "$now" = "$1" ] || die 'selection failed'
+    echo "LA02 $now"
+}
+health() {
+    "$D/control" status >/dev/null
+    select_node
+    delay="$(api '/delay?timeout=7500&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204' | jsonfilter -e '@.delay')"
+    [ "$delay" -gt 0 ] || die 'upstream HTTPS failed'
+    echo "UPSTREAM_HTTPS_OK ${delay}ms"
+    for name in www.baidu.com example.com; do
+        timeout 10 nslookup -type=A "$name" 127.0.0.1:1053 >/dev/null || die "DNS failed for $name"
+    done
+    echo 'DNS_OK local IPv4 ingress, CN and global A queries'
+}
+remove_net() {
+    # A broken fw4 must not short-circuit independent cleanup.
+    bad=0
+    if ours; then rm -f "$INC" || bad=1; fi
+    if hooks >/dev/null 2>&1; then
+        reload_fw || :
+        if hooks >/dev/null 2>&1; then bad=1; fi
+    fi
+    if [ -f "$R/claimed" ]; then
+        for tab in mudi_sb mudi_lock; do
+            if owned "$tab"; then nft delete table inet "$tab" || bad=1; fi
+        done
+        for v in 4 6; do
+            if rules "$v" | our_rule; then
+                ip "-$v" rule del pref 100 iif br-lan fwmark "$MARK" lookup 19289 || bad=1
+            fi
+            if routes "$v" | our_route; then
+                ip "-$v" route del local default dev lo table 19289 || bad=1
+            fi
+            rr="$(rules "$v")" || bad=1
+            rt="$(routes "$v")" || bad=1
+            [ -z "$rr$rt" ] || bad=1
+        done
+        tt="$(nft list tables)" || bad=1
+        if echo "$tt" | grep -Eq '^table inet mudi_(sb|lock)$'; then bad=1; fi
+    fi
+    nft list chain inet fw4 input >/dev/null 2>&1 || bad=1
+    if ours; then bad=1; fi
+    [ "$bad" = 0 ] || return 1
+    rm -f "$R/input.nft" "$R/prefixes" "$R/claimed" "$R/tick.sum" "$R/deep.sum" "$R/new"
+}
+net_lock() {
+    for attempt in $(seq 1 35); do
+        if flock -n 9; then return; fi
+        sleep 1
+    done
+    die 'network lock timed out'
+}
+rollback() {
+    : >"$R/stopping"
+    "$INIT" disable || echo 'disable failed, checking state' >&2
+    timeout -k 2 15 "$INIT" stop || echo 'stop returned error, checking core' >&2
+    for wait in 1 2 3 4 5 6 7 8; do
+        live=0
+        for p in $(pidof sing-box 2>/dev/null || :); do
+            if [ "$(readlink "/proc/$p/exe" 2>/dev/null || :)" = "$D/sing-box" ]; then live=1; fi
+        done
+        [ "$live" = 1 ] || break
+        sleep 1
+    done
+    [ "$live" = 0 ] || die 'core still present, keeping protection'
+    (
+        net_lock
+        for pause in 0 1 2; do
+            sleep "$pause"
+            if remove_net; then exit 0; fi
+        done
+        die 'rollback incomplete, fix fw4 and rerun rollback'
+    ) 9>"$R/net.lock"
+    if "$INIT" enabled || [ -L /etc/rc.d/S12mudi-sb ]; then die 'autostart remains enabled'; fi
+    rm -f "$R/stopping" "$R/trial"
+    echo 'Rollback verified. Stock direct forwarding is permitted.'
+}
+case "$1" in
+    preflight) preflight; exit 0;;
+esac
+[ "$D" = /etc/mudi-sb ] && [ -x "$INIT" ] || die 'not installed'
+[ "$(id -u)" = 0 ] || die 'requires root'
+mkdir -p "$R"
+case "$1" in
+    launch)
+        while ! "$D/control" prime; do
+            [ ! -e "$R/stopping" ] || exit 0
+            sleep 4
+        done
+        exec "$D/sing-box" run -D "$D" -c "$D/config.json";;
+    watch)
+        count=0
+        while :; do
+            sleep 15
+            count=$(((count+1)%4))
+            action=tick
+            [ "$count" -ne 0 ] || action=deep
+            "$D/control" "$action" || logger -t mudi-sb 'network reconciliation failed'
+        done;;
+    arm|prime|tick|deep|refresh)
+        (net_lock; reconcile "$1") 9>"$R/net.lock";;
+    status) (net_lock; status) 9>"$R/net.lock";;
+    health) health;;
+    select) shift; select_node "$@";;
+    expire)
+        sleep 180
+        rm -f "$R/timer-$2"
+        exec "$D/control" timeout "$2";;
+    trial|confirm|timeout|rollback|uninstall)
+        exec 8>"$R/admin.lock"
+        flock -x 8
+        case "$1" in
+            trial)
+                [ ! -e "$R/trial" ] && ! "$INIT" enabled || die 'already in trial or enabled'
+                preflight
+                token="$(cat /proc/sys/kernel/random/uuid)"
+                echo "$token" >"$R/trial"
+                # Match only this expiry timer, never the shell running the trial.
+                start-stop-daemon -S -b -m -p "$R/timer-$token" -x /bin/sh -- "$D/control" expire "$token" 8>&- ||
+                    { rm -f "$R/trial"; die 'expiry timer not started'; }
+                "$INIT" start 8>&- || { rollback; exit 1; }
+                for wait in $(seq 1 20); do ready && break; sleep 1; done
+                if (set -e; "$D/control" tick && "$D/control" status); then
+                    echo 'Confirm within 180s from trial start, otherwise automatic rollback.'
+                else
+                    echo 'Trial failed' >&2
+                    rollback
+                    exit 1
+                fi;;
+            confirm)
+                [ -s "$R/trial" ] || die 'no trial'
+                "$D/control" status
+                "$INIT" enable
+                "$INIT" enabled || die 'enable failed'
+                rm "$R/trial"
+                echo 'Confirmed and enabled at boot.';;
+            timeout)
+                [ "$(cat "$R/trial" 2>/dev/null || :)" = "$2" ] || exit 0
+                rollback;;
+            rollback|uninstall)
+                cmp -s service "$INIT" || die 'init script changed, refusing operation'
+                rollback
+                if [ "$1" = uninstall ]; then
+                    cmp -s service "$INIT" || die 'init script changed, refusing removal'
+                    rm "$INIT"
+                    rm -f SHA256SUMS config.json geosite-cn.srs policy.nft mode control service input.nft sing-box LICENSE install.sh state.db
+                    cd /
+                    rmdir /etc/mudi-sb
+                fi;;
+        esac;;
+    *) die 'commands: preflight trial status health select [tag] confirm refresh rollback uninstall';;
+esac

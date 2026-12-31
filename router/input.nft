@@ -1,0 +1,3 @@
+# fw4 chain-pre/input. Accept only the transparent sockets and intercepted DNS.
+iifname "br-lan" meta l4proto { tcp, udp } meta mark & 0x40000000 != 0 socket transparent 1 counter accept comment "m7-sb-tproxy"
+iifname "br-lan" ct status dnat ct original proto-dst 53 meta l4proto { tcp, udp } th dport { 1053, 1054 } counter accept comment "m7-sb-dns"

@@ -1,0 +1,25 @@
+{
+  "check-linux": {
+    "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.12/sing-box-1.14.12-linux-amd64.tar.gz",
+    "archive_hash": "sha256:46c37c49897680f296d2af2b142ddc02fce6f9db139ffbf51b61389f6c22be2a",
+    "sha256": "e65b2468a3da341e2e12f0497014d3ce8456d512483f512f4e629721e61ebe0c"
+  },
+  "sing-box": {
+    "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.12/sing-box-1.14.12-linux-arm64-musl.tar.gz",
+    "archive_hash": "sha256:2b082a0057182ef7aa8fce812739c5f82d9d4474365bf9a9b1747971705beec1",
+    "sha256": "e92c4163fcfaa46374c678b0980cd45f786852150d6fbd8b8eced28c92b41ddb"
+  },
+  "check.exe": {
+    "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.12/sing-box-1.14.12-windows-amd64.zip",
+    "archive_hash": "sha256:9ac21f14aa2b5e7c9f93109959403fcdbce16932af774e134c34f0ee0da89a47",
+    "sha256": "a6537f3611a5b3859569d4669cc25668d6989d90b2345782e8b94754a7fd168c"
+  },
+  "geoip-cn.srs": {
+    "url": "https://api.github.com/repos/SagerNet/sing-geoip/contents/geoip-cn.srs?ref=c948ee42f8a031c96bda72b172dc97a9906083d5",
+    "sha256": "d6e50145ad38551756968453daa4477a4b8446870db93d4720fe1a2e5a390592"
+  },
+  "geosite-cn.srs": {
+    "url": "https://api.github.com/repos/SagerNet/sing-geosite/contents/geosite-cn.srs?ref=c706b293ff887738607a629ad2e6a817d239c7d4",
+    "sha256": "e928f74a8ca3081c78688e60902c2e9078ab37766ce2614e06ade8f88cb56664"
+  }
+}

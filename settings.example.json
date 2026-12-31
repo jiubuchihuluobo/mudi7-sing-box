@@ -1,0 +1,35 @@
+{
+  "clients": ["02:00:00:00:00:07"],
+  "bypass_clients": [],
+  "force_proxy": [],
+  "force_direct": [],
+  "default": "HY2-IPv6",
+  "nodes": [
+    {
+      "tag": "HY2-IPv6", "type": "hysteria2",
+      "server": "2001:db8::7", "port": 443,
+      "sni": "hy.example.invalid", "password": "EXAMPLE-ONLY",
+      "spki_base64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    {
+      "tag": "HY2-IPv4", "type": "hysteria2",
+      "server": "192.0.2.7", "port": 443,
+      "sni": "hy.example.invalid", "password": "EXAMPLE-ONLY",
+      "spki_base64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    {
+      "tag": "REALITY-IPv4", "type": "vless",
+      "server": "198.51.100.7", "port": 443, "sni": "vision.example.invalid",
+      "uuid": "00000000-0000-4000-8000-000000000000",
+      "public_key": "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "short_id": "0011223344556677", "fingerprint": "chrome"
+    },
+    {
+      "tag": "REALITY-IPv6", "type": "vless",
+      "server": "2001:db8::8", "port": 443, "sni": "vision.example.invalid",
+      "uuid": "00000000-0000-4000-8000-000000000000",
+      "public_key": "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "short_id": "0011223344556677", "fingerprint": "chrome"
+    }
+  ]
+}
